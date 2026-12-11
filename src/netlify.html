@@ -1,0 +1,161 @@
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="https://accounts.google.com/gsi/client" async defer></script>
+<style>
+#loginBox{position:fixed;inset:0;z-index:50;display:flex;align-items:center;justify-content:center;background:rgba(10,20,14,.55);padding:16px}
+#loginBox[hidden]{display:none}
+#loginBox form{background:var(--surface,#fff);color:var(--ink,#1d2a22);border:3px solid var(--ink,#1d2a22);border-radius:10px;box-shadow:5px 5px 0 var(--ink,#1d2a22);padding:20px;display:flex;flex-direction:column;gap:10px;width:min(340px,100%);font:15px var(--body,system-ui)}
+#loginBox h2{margin:0 0 4px;font:400 14px var(--pixel,monospace)}
+#loginBox input{font:16px var(--body,system-ui);padding:9px 12px;border-radius:8px;border:1px solid var(--line,#c3dcc8);background:var(--surface,#fff);color:var(--ink,#1d2a22)}
+#loginBox button{font:600 15px var(--body,system-ui);min-height:42px;border-radius:8px;border:1px solid var(--gym,#0b8fa3);background:var(--gym,#0b8fa3);color:var(--surface,#fff);cursor:pointer}
+#loginMsg{margin:0;font-size:13px;color:var(--warn,#9a4a1c);min-height:1em}
+</style>
+<script>
+/* Ciudad Azafrán fuera de Claude: guardado en Supabase y Google Calendar con tu cuenta de Google */
+(() => {
+  const SB_URL = 'https://uglakfpaqucjuxhydqwf.supabase.co';
+  const SB_KEY = 'sb_publishable_nIwv3_S80Y5hHieLyCYg_g_8UB_rUH1';
+  const GOOGLE_CLIENT_ID = '';           // ID de cliente OAuth de Google Cloud (tipo «Aplicación web»)
+  const TZ = 'Europe/Madrid';
+  const SCOPES = 'https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/calendar.calendarlist.readonly';
+  const TABLE = 'azafran_docs';
+  const clone = x => x == null ? x : JSON.parse(JSON.stringify(x));
+
+  /* ---------- guardado (misma forma que el guardado de Claude) ---------- */
+  let sb = null, uid = null, cache = new Map(), docSubs = new Map(), colSubs = new Map();
+  const snapOf = path => { const has = cache.has(path); return {id: path.split('/').pop(), exists: has, data: () => has ? clone(cache.get(path)) : undefined}; };
+  const colOf = c => ({docs: [...cache.keys()].filter(p => p.startsWith(c + '/') && !p.slice(c.length + 1).includes('/')).map(snapOf)});
+  function notify(path){
+    (docSubs.get(path) || []).forEach(f => { try { f(snapOf(path)); } catch(e) { console.error(e); } });
+    const c = path.split('/').slice(0, -1).join('/');
+    (colSubs.get(c) || []).forEach(f => { try { f(colOf(c)); } catch(e) { console.error(e); } });
+  }
+  async function write(path, data){
+    if (data === null){
+      const {error} = await sb.from(TABLE).delete().eq('user_id', uid).eq('path', path);
+      if (error) throw {code: 'write_failed', message: error.message};
+      cache.delete(path);
+    } else {
+      const {error} = await sb.from(TABLE).upsert({user_id: uid, path, data: clone(data)});
+      if (error) throw {code: 'write_failed', message: error.message};
+      cache.set(path, clone(data));
+    }
+    notify(path);
+  }
+  const docApi = path => ({
+    get: async () => snapOf(path),
+    set: data => write(path, data),
+    delete: () => write(path, null),
+    onSnapshot(f){ if (!docSubs.has(path)) docSubs.set(path, []); docSubs.get(path).push(f); setTimeout(() => f(snapOf(path)), 0); return () => {}; }
+  });
+  const dbApi = {
+    doc: docApi,
+    collection: c => ({
+      doc: id => docApi(c + '/' + id),
+      onSnapshot(f){ if (!colSubs.has(c)) colSubs.set(c, []); colSubs.get(c).push(f); setTimeout(() => f(colOf(c)), 0); return () => {}; }
+    })
+  };
+  async function loadAll(){
+    const {data, error} = await sb.from(TABLE).select('path,data').eq('user_id', uid);
+    if (error) throw error;
+    const before = new Set(cache.keys());
+    cache = new Map(data.map(r => [r.path, r.data]));
+    new Set([...before, ...cache.keys()]).forEach(notify);
+  }
+  function loginForm(){
+    return new Promise(resolve => {
+      const box = document.createElement('div'); box.id = 'loginBox';
+      box.innerHTML = '<form><h2>Ciudad Azafrán</h2><input type="email" id="lgE" placeholder="Correo" autocomplete="username" required><input type="password" id="lgP" placeholder="Contraseña" autocomplete="current-password" required><button type="submit">Entrar</button><p id="loginMsg"></p></form>';
+      document.body.appendChild(box);
+      box.querySelector('form').addEventListener('submit', async e => {
+        e.preventDefault();
+        const msg = box.querySelector('#loginMsg'); msg.textContent = 'Entrando…';
+        const {data, error} = await sb.auth.signInWithPassword({email: box.querySelector('#lgE').value.trim(), password: box.querySelector('#lgP').value});
+        if (error){ msg.textContent = 'Correo o contraseña incorrectos.'; return; }
+        box.remove(); resolve(data.session);
+      });
+    });
+  }
+  let dbReady = null;
+  function startDb(){
+    if (dbReady) return dbReady;
+    dbReady = (async () => {
+      if (!window.supabase) return null;
+      sb = window.supabase.createClient(SB_URL, SB_KEY);
+      let {data: {session}} = await sb.auth.getSession();
+      if (!session) session = await loginForm();
+      uid = session.user.id;
+      await loadAll();
+      sb.channel('azafran-' + uid).on('postgres_changes', {event: '*', schema: 'public', table: TABLE, filter: 'user_id=eq.' + uid}, p => {
+        if (p.eventType === 'DELETE'){ const path = p.old && p.old.path; if (path && cache.has(path)){ cache.delete(path); notify(path); } return; }
+        const r = p.new; if (!r || !r.path) return;
+        if (JSON.stringify(cache.get(r.path)) === JSON.stringify(r.data)) return;
+        cache.set(r.path, r.data); notify(r.path);
+      }).subscribe();
+      addEventListener('visibilitychange', () => { if (!document.hidden) loadAll().catch(() => {}); });
+      return dbApi;
+    })().catch(e => { console.error(e); return null; });
+    return dbReady;
+  }
+
+  /* ---------- Google Calendar con tu cuenta de Google ---------- */
+  const TK = 'azafran_gtoken';
+  let token = null, pending = null, tokenClient = null;
+  try { const t = JSON.parse(localStorage.getItem(TK) || 'null'); if (t && t.exp > Date.now() + 60000) token = t; } catch(_) {}
+  const valid = () => token && token.exp > Date.now() + 60000;
+  function askToken(){                       // solo desde un clic: Google abre su ventana
+    if (!GOOGLE_CLIENT_ID || !(window.google && google.accounts && google.accounts.oauth2)) return;
+    if (pending) return;
+    let ok, ko; pending = new Promise((a, b) => { ok = a; ko = b; });
+    pending.catch(() => {});
+    tokenClient = google.accounts.oauth2.initTokenClient({
+      client_id: GOOGLE_CLIENT_ID, scope: SCOPES,
+      callback: r => {
+        const p = pending; pending = null;
+        if (r && r.access_token){ token = {v: r.access_token, exp: Date.now() + (r.expires_in || 3600) * 1000}; try { localStorage.setItem(TK, JSON.stringify(token)); } catch(_) {} ok(token); }
+        else ko({code: 'google_login'});
+      },
+      error_callback: () => { pending = null; ko({code: 'google_login'}); }
+    });
+    tokenClient.requestAccessToken({prompt: ''});
+    return pending;
+  }
+  document.addEventListener('click', e => { if (e.target.closest && e.target.closest('#menuSync') && !valid()) askToken(); }, true);
+  async function getToken(){
+    if (!GOOGLE_CLIENT_ID) throw {code: 'google_config'};
+    if (valid()) return token.v;
+    if (pending) return (await pending).v;
+    throw {code: 'google_login'};
+  }
+  async function gapi(method, path, body, query){
+    const t = await getToken();
+    const url = new URL('https://www.googleapis.com/calendar/v3' + path);
+    Object.entries(query || {}).forEach(([k, v]) => v != null && url.searchParams.set(k, v));
+    const r = await fetch(url, {method, headers: Object.assign({Authorization: 'Bearer ' + t}, body ? {'Content-Type': 'application/json'} : {}), body: body ? JSON.stringify(body) : undefined});
+    if (r.status === 401){ token = null; try { localStorage.removeItem(TK); } catch(_) {} throw {code: 'google_login'}; }
+    if (r.status === 404 || r.status === 410) throw {code: 'tool_error'};
+    if (!r.ok) throw {code: 'server_unavailable', message: await r.text()};
+    return r.status === 204 ? {} : r.json();
+  }
+  const enc = encodeURIComponent;
+  const iso = local => new Date(local).toISOString();
+  const TOOLS = {
+    list_calendars: async () => ({calendars: ((await gapi('GET', '/users/me/calendarList', null, {maxResults: 250})).items || []).map(c => ({id: c.id, summary: c.summaryOverride || c.summary}))}),
+    create_event: async a => gapi('POST', `/calendars/${enc(a.calendarId)}/events`, {
+      summary: a.summary, description: a.description,
+      start: {dateTime: a.startTime, timeZone: TZ}, end: {dateTime: a.endTime, timeZone: TZ},
+      reminders: {useDefault: a.useDefaultReminders !== false}
+    }, {sendUpdates: 'none'}),
+    update_event: async a => gapi('PATCH', `/calendars/${enc(a.calendarId)}/events/${enc(a.eventId)}`, {summary: a.summary}, {sendUpdates: 'none'}),
+    delete_event: async a => gapi('DELETE', `/calendars/${enc(a.calendarId)}/events/${enc(a.eventId)}`, null, {sendUpdates: 'none'}),
+    list_events: async a => ({events: (await gapi('GET', `/calendars/${enc(a.calendarId)}/events`, null, {timeMin: iso(a.startTime), timeMax: iso(a.endTime), q: a.fullText, maxResults: a.pageSize || 10, singleEvents: 'true'})).items || []})
+  };
+  const mcpApi = {
+    async callTool(server, tool, args){
+      const f = TOOLS[tool]; if (!f) throw {code: 'tool_error'};
+      return {payload: await f(args || {})};
+    }
+  };
+
+  window.claude = {use: async name => name === 'db' ? startDb() : name === 'mcp' ? mcpApi : null};
+})();
+</script>
